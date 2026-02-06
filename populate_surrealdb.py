@@ -2,8 +2,8 @@
 import requests
 import gzip
 import os
-import asyncio
-from surrealdb import AsyncSurreal, RecordID
+import argparse
+from surrealdb import Surreal, RecordID
 
 # URLs for data download
 NAME_BASICS_URL = 'https://datasets.imdbws.com/name.basics.tsv.gz'
@@ -42,9 +42,9 @@ def download_or_open(url: str, filename: str, verbose=False):
     # Open the file for reading in binary mode
     return open(filename, 'rb')
 
-async def create_schema(db):
+def create_schema(db):
     # Define schemas and relationships
-    await db.query("""
+    db.query("""
     DEFINE TABLE name SCHEMAFULL;
     DEFINE FIELD primaryName ON name TYPE string;
     DEFINE FIELD birthYear ON name TYPE string | null DEFAULT null;
@@ -73,9 +73,9 @@ async def create_schema(db):
     DEFINE FIELD characters ON worked TYPE any DEFAULT null;
     """)
 
-async def create_indices(db):
-    # Define schemas and relationships
-    await db.query("""
+def create_indices(db):
+    # Define indices
+    db.query("""
     DEFINE ANALYZER search_analyzer TOKENIZERS class FILTERS lowercase, ascii, edgengram(2, 5); 
     DEFINE INDEX name_index ON TABLE name FIELDS primaryName SEARCH ANALYZER search_analyzer;
     DEFINE INDEX title_index ON TABLE title FIELDS primaryTitle SEARCH ANALYZER search_analyzer;
@@ -83,105 +83,75 @@ async def create_indices(db):
     DEFINE INDEX title_votes_idx ON title FIELDS numVotes;
     """)
 
-async def load_names(db, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
-    print('Counting names to insert...')
-    with gzip.open(download_or_open(NAME_BASICS_URL, 'name.basics.tsv.gz', verbose=verbose), 'rt') as f:
-        total = 0
-        for _ in f:
-            total += 1
-    print(f'Done counting. Will insert {total} names.')
-
-    skip_count = (await db.query('SELECT count() FROM name GROUP ALL'))[0]['count']
-
-    with gzip.open(download_or_open(NAME_BASICS_URL, 'name.basics.tsv.gz'), 'rt') as f:
+def get_top_titles_by_ratings(db, top_n, verbose=False):
+    """Get the top N titles by number of ratings"""
+    if verbose:
+        print(f'Getting top {top_n} titles by number of ratings...')
+    
+    top_titles = {}
+    
+    with gzip.open(download_or_open(TITLE_RATINGS_URL, 'title.ratings.tsv.gz', verbose=verbose), 'rt') as f:
         next(f)  # skip header
-        if verbose:
-            print('Loading names into database...')
         
-        count = 0
-        records = []
+        # Read all ratings into memory and sort
+        ratings = []
         for line in f:
-            nconst, primaryName, birthYear, deathYear, primaryProfession, knownForTitles = line.strip().split('\t')
-            
-            # Replace "\\N" with None for SurrealDB
-            if birthYear == "\\N":
-                birthYear = None
-            if deathYear == "\\N":
-                deathYear = None
-            if primaryProfession == "\\N":
-                primaryProfession = None
-            if knownForTitles == "\\N":
-                knownForTitles = None
-                
-            count += 1
-
-            if count > skip_count:
-                record = {
-                    "id": RecordID('name', nconst),
-                    "primaryName": primaryName,
-                    "birthYear": birthYear,
-                    "deathYear": deathYear,
-                    "primaryProfession": primaryProfession,
-                    "knownForTitles": knownForTitles
-                }
-                records.append(record)
-            
-            if len(records) >= batch_size:
-                await db.insert('name', records)
-                records = []
-                if verbose and count % 10000 == 0:
-                    percent = 100.0 * count / total
-                    print(f"\rLoaded {count} names ({percent:.1f}%)...", end='', flush=True)
-                
-        # Insert any remaining records
-        if records:
-            await db.insert('name', records)
+            tconst, averageRating, numVotes = line.strip().split('\t')
+            ratings.append((tconst, float(averageRating), int(numVotes)))
+        
+        # Sort by numVotes in descending order
+        ratings.sort(key=lambda x: x[2], reverse=True)
+        
+        # Take top N
+        top_ratings = ratings[:top_n]
         
         if verbose:
-            print(f"\rLoaded {count} names. Done")
+            print(f'Selected top {len(top_ratings)} titles with ratings')
+        
+        # Store top titles in a dictionary for quick lookup
+        for tconst, averageRating, numVotes in top_ratings:
+            top_titles[tconst] = {
+                "averageRating": averageRating,
+                "numVotes": numVotes
+            }
+    
+    return top_titles
 
-
-async def load_titles(db, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
-    print('Counting titles to insert...')
-    with gzip.open(download_or_open(TITLE_BASICS_URL, 'title.basics.tsv.gz', verbose=verbose), 'rt') as f:
-        next(f)  # skip header
-        total = 0
-        for _ in f:
-            total += 1
-    print(f'Done counting. Will insert {total} titles.')
-
-    skip_count = (await db.query('SELECT count() FROM title GROUP ALL'))[0]['count']
-
+def load_titles(db, top_titles, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
+    """Load only the top titles into database"""
+    if verbose:
+        print(f'Loading {len(top_titles)} top titles into database...')
+    
     with gzip.open(download_or_open(TITLE_BASICS_URL, 'title.basics.tsv.gz'), 'rt') as f:
         next(f)  # skip header
-        if verbose:
-            print('Loading titles into database...')
         
         count = 0
+        inserted = 0
         records = []
+        
         for line in f:
             tconst, titleType, primaryTitle, originalTitle, isAdult, startYear, endYear, runtimeMinutes, genres = line.strip().split('\t')
             
-            # Replace "\\N" with None for SurrealDB
-            if titleType == "\\N":
-                titleType = None
-            if primaryTitle == "\\N":
-                primaryTitle = None
-            if originalTitle == "\\N":
-                originalTitle = None
-            if startYear == "\\N":
-                startYear = None
-            if endYear == "\\N":
-                endYear = None
-            if runtimeMinutes == "\\N":
-                runtimeMinutes = None
-            if genres == "\\N":
-                genres = None
-                
-
             count += 1
-
-            if count > skip_count:
+            
+            # Only process titles that are in our top titles list
+            if tconst in top_titles:
+                # Replace "\\N" with None for SurrealDB
+                if titleType == "\\N":
+                    titleType = None
+                if primaryTitle == "\\N":
+                    primaryTitle = None
+                if originalTitle == "\\N":
+                    originalTitle = None
+                if startYear == "\\N":
+                    startYear = None
+                if endYear == "\\N":
+                    endYear = None
+                if runtimeMinutes == "\\N":
+                    runtimeMinutes = None
+                if genres == "\\N":
+                    genres = None
+                
                 record = {
                     "id": RecordID('title', tconst),
                     "titleType": titleType,
@@ -192,58 +162,63 @@ async def load_titles(db, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
                     "endYear": endYear,
                     "runtimeMinutes": runtimeMinutes,
                     "genres": genres,
-                    "numVotes": 0,
-                    "averageRating": 0.0
+                    "numVotes": top_titles[tconst]["numVotes"],
+                    "averageRating": top_titles[tconst]["averageRating"]
                 }
                 records.append(record)
-            
-            if len(records) >= batch_size:
-                await db.insert('title', records)
-                count += len(records)
-                records = []
-                if verbose and count % 10000 == 0:
-                    percent = 100.0 * count / total
-                    print(f"\rLoaded {count} titles ({percent:.1f}%)...", end='', flush=True)
+                inserted += 1
                 
+                if len(records) >= batch_size:
+                    db.insert('title', records)
+                    records = []
+                    if verbose:
+                        print(f"\rProcessed {count} titles, inserted {inserted}...", end='', flush=True)
+            
+            if verbose and count % 10000 == 0:
+                print(f"\rProcessed {count} titles, inserted {inserted}...", end='', flush=True)
+        
         # Insert any remaining records
         if records:
-            await db.insert('title', records)
+            db.insert('title', records)
         
         if verbose:
-            print(f"\rLoaded {count} titles. Done")
+            print(f"\rProcessed {count} titles, inserted {inserted}. Done")
 
-
-async def load_principals(db, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
-    print('Counting principals ("worked" relations) to insert...')
-    with gzip.open(download_or_open(TITLE_PRINCIPALS_URL, 'title.principals.tsv.gz', verbose=verbose), 'rt') as f:
-        total = 0
-        for _ in f:
-            total += 1
-    print(f'Done counting. Will insert {total} principals.')
+def get_relevant_names(db, top_titles, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
+    """
+    Scan through principals, add worked relations for top titles,
+    and collect nconst values for names that need to be inserted
+    """
+    if verbose:
+        print('Processing principals and collecting relevant names...')
     
-    skip_count = (await db.query('SELECT count() FROM worked GROUP ALL'))[0]['count']
-
+    relevant_names = set()
+    
     with gzip.open(download_or_open(TITLE_PRINCIPALS_URL, 'title.principals.tsv.gz'), 'rt') as f:
-        header = next(f)  # skip header
-        if verbose:
-            print('Loading principals ("worked" relations) into database...')
+        next(f)  # skip header
         
         count = 0
+        inserted = 0
         records = []
+        
         for line in f:
             tconst, ordering, nconst, category, job, characters = line.strip().split('\t')
             
-            # Replace "\\N" with None for SurrealDB
-            if category == "\\N":
-                category = None
-            if job == "\\N":
-                job = None
-            if characters == "\\N":
-                characters = None
-
             count += 1
             
-            if count > skip_count:
+            # Only process principals for top titles
+            if tconst in top_titles:
+                # Add this name to our set of relevant names
+                relevant_names.add(nconst)
+                
+                # Replace "\\N" with None for SurrealDB
+                if category == "\\N":
+                    category = None
+                if job == "\\N":
+                    job = None
+                if characters == "\\N":
+                    characters = None
+                
                 record = {
                     "out": RecordID('title', tconst),
                     "in": RecordID('name', nconst),
@@ -253,90 +228,121 @@ async def load_principals(db, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
                     "characters": characters
                 }
                 records.append(record)
-            
-            if len(records) >= batch_size:
-                await db.insert_relation('worked', records) 
-                records = []
-                if verbose and count % 10000 == 0:
-                    percent = 100.0 * count / total
-                    print(f"\rLoaded {count} principals ({percent:.1f}%)...", end='', flush=True)
+                inserted += 1
                 
+                if len(records) >= batch_size:
+                    db.insert_relation('worked', records) 
+                    records = []
+            
+            if verbose and count % 10000 == 0:
+                print(f"\rProcessed {count} principals, inserted {inserted} relations, found {len(relevant_names)} names...", end='', flush=True)
+        
         # Insert any remaining records
         if records:
-            await db.insert_relation('worked', records) 
+            db.insert_relation('worked', records)
         
         if verbose:
-            print(f'\rLoaded {count} principals ("worked" relations). Done')
+            print(f"\rProcessed {count} principals, inserted {inserted} relations, found {len(relevant_names)} names. Done")
+    
+    return relevant_names
 
-
-async def load_ratings(db, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
-    print('Counting ratings to update...')
-    with gzip.open(download_or_open(TITLE_RATINGS_URL, 'title.ratings.tsv.gz', verbose=verbose), 'rt') as f:
-        total = 0
-        for _ in f:
-            total += 1
-    print(f'Done counting. Will update {total} ratings.')
-
-    with gzip.open(download_or_open(TITLE_RATINGS_URL, 'title.ratings.tsv.gz'), 'rt') as f:
-        header = next(f)  # skip header
-        if verbose:
-            print('Loading ratings into database...')
+def load_relevant_names(db, relevant_names, batch_size=DEFAULT_BATCH_SIZE, verbose=False):
+    """Load only the names that are relevant to our top titles"""
+    if verbose:
+        print(f'Loading {len(relevant_names)} relevant names into database...')
+    
+    with gzip.open(download_or_open(NAME_BASICS_URL, 'name.basics.tsv.gz'), 'rt') as f:
+        next(f)  # skip header
         
         count = 0
-        batch_updates = []
+        inserted = 0
+        records = []
         
         for line in f:
-            tconst, averageRating, numVotes = line.strip().split('\t')
+            nconst, primaryName, birthYear, deathYear, primaryProfession, knownForTitles = line.strip().split('\t')
             
-            # Prepare update data
-            update_data = {
-                "id": f"title:{tconst}",
-                "averageRating": float(averageRating),
-                "numVotes": int(numVotes)
-            }
-            batch_updates.append(update_data)
+            count += 1
             
-            if len(batch_updates) >= batch_size:
-                await db.update("title", batch_updates)
-                count += len(batch_updates)
-                batch_updates = []
-                if verbose and count % 10000 == 0:
-                    percent = 100.0 * count / total
-                    print(f"\rUpdated {count} ratings ({percent:.1f}%)...", end='', flush=True)
+            # Only process names that are in our relevant names set
+            if nconst in relevant_names:
+                # Replace "\\N" with None for SurrealDB
+                if birthYear == "\\N":
+                    birthYear = None
+                if deathYear == "\\N":
+                    deathYear = None
+                if primaryProfession == "\\N":
+                    primaryProfession = None
+                if knownForTitles == "\\N":
+                    knownForTitles = None
+                
+                record = {
+                    "id": RecordID('name', nconst),
+                    "primaryName": primaryName,
+                    "birthYear": birthYear,
+                    "deathYear": deathYear,
+                    "primaryProfession": primaryProfession,
+                    "knownForTitles": knownForTitles
+                }
+                records.append(record)
+                inserted += 1
+                
+                if len(records) >= batch_size:
+                    db.insert('name', records)
+                    records = []
+            
+            if verbose and count % 10000 == 0:
+                print(f"\rProcessed {count} names, inserted {inserted}...", end='', flush=True)
         
-        # Update any remaining records
-        if batch_updates:
-            await db.update("title", batch_updates)
-            count += len(batch_updates)
+        # Insert any remaining records
+        if records:
+            db.insert('name', records)
         
         if verbose:
-            print(f"\rUpdated {count} ratings. Done")
+            print(f"\rProcessed {count} names, inserted {inserted}. Done")
 
-
-async def main():
+def main():
+    # Set up CLI argument parsing
+    parser = argparse.ArgumentParser(description='Load IMDB data into SurrealDB')
+    parser.add_argument('-n', '--top', type=int, default=1000,
+                        help='Number of top titles by ratings to include (default: 1000)')
+    parser.add_argument('-b', '--batch-size', type=int, default=DEFAULT_BATCH_SIZE,
+                        help=f'Batch size for database operations (default: {DEFAULT_BATCH_SIZE})')
+    parser.add_argument('-v', '--verbose', action='store_true',
+                        help='Enable verbose output')
+    
+    args = parser.parse_args()
+    
     try:
         # Connect to SurrealDB
-        db = AsyncSurreal(f"ws://{SURREALDB_HOST}:{SURREALDB_PORT}/rpc")
+        db = Surreal(f"ws://{SURREALDB_HOST}:{SURREALDB_PORT}/rpc")
         
         # Sign in to SurrealDB
-        await db.signin({"username": SURREALDB_USER, "password": SURREALDB_PASS})
+        db.signin({"username": SURREALDB_USER, "password": SURREALDB_PASS})
         
         # Use the specified namespace and database
-        await db.use(SURREALDB_NS, SURREALDB_DB)
+        db.use(SURREALDB_NS, SURREALDB_DB)
         
         # Create schema
-        await create_schema(db)
+        create_schema(db)
+        create_indices(db)
         
-        # Load data
-        await load_names(db, verbose=True)
-        await load_titles(db, verbose=True)
-        await load_principals(db, verbose=True)
-        await load_ratings(db, verbose=True)
+        # Get top N titles by number of ratings
+        top_titles = get_top_titles_by_ratings(db, args.top, verbose=args.verbose)
+        
+        # Load only the top titles
+        load_titles(db, top_titles, batch_size=args.batch_size, verbose=args.verbose)
+        
+        # Process principals and get relevant names
+        relevant_names = get_relevant_names(db, top_titles, batch_size=args.batch_size, verbose=args.verbose)
+        
+        # Load only the relevant names
+        load_relevant_names(db, relevant_names, batch_size=args.batch_size, verbose=args.verbose)
+        
+        print(f'Successfully loaded data for top {args.top} titles with all related names and relationships')
         
     finally:
         # Close the connection
-        await db.close()
-
+        db.close()
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    main()
